@@ -8,11 +8,12 @@ from datetime import date, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import agro, climate, nasa_client, physics, providers, store
+from backend import agro, climate, nasa_client, physics, providers, store, texts
 from backend.main import app
 
 START = date(1991, 1, 1)
 END = date(2026, 11, 7)
+REAL_SOIL, REAL_FORECAST = providers.soil, providers.forecast  # the client fixture replaces them
 
 
 # ---------- physics ----------
@@ -139,6 +140,31 @@ def test_soil_index_and_custom_rotation():
     assert agro.conflicts([["chickpea", "sorghum"]])[0]["overlap_days"] > 0
 
 
+def _advice_inputs():
+    d = climate.prepare(fake_data())
+    field = agro.Field(d)
+    rot = field.rotations("cotton_mono", None, {"water": 100, "income": 0, "soil": 0, "risk": 0})
+    return climate.analyze(d), field.crops(), rot
+
+
+def test_advice_when_current_rotation_needs_no_water():
+    clim, crops, rot = _advice_inputs()
+    best = next(it for it in rot["items"] if it["id"] == rot["best_id"])
+    best["vs_current"].update({"water_m3_ha": -500, "water_pct": None})  # current p50 water is 0
+    for lang in ("en", "uz"):
+        assert texts.advice(lang, clim, crops, rot, {})
+
+
+def test_frost_advice_says_shorter_when_season_shrinks():
+    clim, crops, rot = _advice_inputs()
+    clim["frost"] = {"baseline": {"last_spring_frost": "04-01"}, "recent": {"last_spring_frost": "04-10"},
+                     "frost_free_change_days": -7}
+    frost = lambda lang: next(a["text"] for a in texts.advice(lang, clim, crops, rot, {})
+                              if "frost-free" in a["text"] or "sovuqsiz" in a["text"])
+    assert "7 days shorter" in frost("en") and "-7" not in frost("en")
+    assert "7 kunga qisqargan" in frost("uz") and "-7" not in frost("uz")
+
+
 # ---------- API ----------
 
 @pytest.fixture
@@ -166,7 +192,7 @@ def test_full_analysis_from_cache(client):
     assert body["coverage"]["soil"] == "default" and body["soil"]["class"] == "medium"
     assert body["coverage"]["forecast"] == "climatology" and body["now"]["week_basis"]["source"] == "climatology"
     assert {w["provider"] for w in body["warnings"]} == {"soilgrids", "open_meteo"}
-    assert len(body["map_layers"]) == 4
+    assert len(body["map_layers"]) == 6
     chosen = client.get("/api/analyze?lat=41.3&lon=69.2&soil=light&irrigation=drip").json()
     assert chosen["coverage"]["soil"] == "chosen" and chosen["rotations"]["irrigation_efficiency"] == 0.9
     assert not any(w["provider"] == "soilgrids" for w in chosen["warnings"])
@@ -204,6 +230,19 @@ def test_degrades_step_by_step(client, monkeypatch):
     assert body["climate"]["shift"].get("hot_days") is None and body["now"]["recent"] is None
 
 
+@pytest.mark.parametrize("body", [[1, 2], {"properties": {"layers": [{"name": "clay", "depths": [{}]}]},
+                                          "daily": {"time": ["2026-01-01"], "precipitation_sum": 5}}])
+def test_malformed_provider_response_does_not_break_analysis(client, monkeypatch, body):
+    monkeypatch.setattr(providers, "soil", REAL_SOIL)
+    monkeypatch.setattr(providers, "forecast", REAL_FORECAST)
+    monkeypatch.setattr(providers, "_soil_cache", {})
+    monkeypatch.setattr(providers, "_down_until", {})
+    monkeypatch.setattr(providers, "_fetch", lambda p, lat, lon: body)
+    res = client.get("/api/analyze?lat=41.3&lon=69.2")
+    assert res.status_code == 200 and res.json()["rotations"]["items"]
+    assert {w["provider"] for w in res.json()["warnings"]} == {"soilgrids", "open_meteo"}
+
+
 def test_layer_provider_down_is_reported(client, monkeypatch):
     monkeypatch.setattr(providers, "check", lambda p, force=False: {"status": "down", "ms": None, "message": "Timeout"})
     body = client.get("/api/analyze?lat=41.3&lon=69.2").json()
@@ -234,11 +273,22 @@ def test_provider_editing_needs_token_and_validates(client, monkeypatch):
     assert client.post("/api/providers", json={**spec, "id": "bad_url", "url_template": "http://x/{z}/{x}/{y}"}, headers=ok).status_code == 422
     assert client.post("/api/providers", json={**spec, "id": "local", "url_template": "https://127.0.0.1/{z}/{x}/{y}"}, headers=ok).status_code == 422
 
-    assert len(client.get("/api/layers").json()) == 5
+    assert len(client.get("/api/layers").json()) == 7
     assert client.patch("/api/providers/my_tiles", json={"enabled": False}, headers=ok).json()["enabled"] is False
-    assert len(client.get("/api/layers").json()) == 4
+    assert len(client.get("/api/layers").json()) == 6
     assert client.patch("/api/providers/nasa_power", json={"enabled": False}, headers=ok).status_code == 200
     off = client.get("/api/analyze?lat=41.3&lon=69.2").json()
     assert off["source"] == "disabled" and off["climate"] is None
     assert client.delete("/api/providers/nasa_power", headers=ok).status_code == 422
     assert client.delete("/api/providers/my_tiles", headers=ok).status_code == 200
+
+
+def test_gibs_layers_are_dated_except_grace():
+    from backend import providers
+    gibs = next(p for p in providers.BUILTIN if p["id"] == "nasa_gibs")
+    ids = {layer["id"]: layer for layer in gibs["layers"]}
+    assert "SMAP_L4_Analyzed_Root_Zone_Soil_Moisture" in ids
+    assert ids["VIIRS_SNPP_CorrectedReflectance_TrueColor"]["url"].endswith(".jpg")
+    assert not ids["GRACE_Tellus_Liquid_Water_Equivalent_Thickness_Mascon_CRI"]["dated"]
+    for layer in gibs["layers"]:
+        assert "/default/default/" in layer["url"]  # the site swaps the second "default" for a date
