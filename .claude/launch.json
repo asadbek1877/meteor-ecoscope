@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "terrashift",
+      "runtimeExecutable": "D:\\nasa\\meteor-field-shift\\.venv\\Scripts\\python.exe",
+      "runtimeArgs": ["-m", "uvicorn", "backend.main:app", "--port", "8000", "--app-dir", "D:\\nasa\\meteor-field-shift\\meteor-field-shift"],
+      "port": 8000
+    }
+  ]
+}
